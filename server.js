@@ -176,7 +176,9 @@ function destroyLobbyIfEmpty(lobby) {
     if (connectedPlayers(lobby).length === 0) {
         clearLobbyTimer(lobby);
         lobbies.delete(lobby.code);
+        return true;
     }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +385,9 @@ io.on("connection", (socket) => {
                 hasGuessed: player.hasGuessedThisRound,
             };
         }
+        if (lobby.state === "ended") {
+            payload.ended = { standings: publicLobbyState(lobby).players };
+        }
         cb(payload);
         broadcastLobbyUpdate(lobby);
     });
@@ -459,7 +464,30 @@ io.on("connection", (socket) => {
         finishGame(lobby);
     });
 
-    socket.on("leave_lobby", () => handleDisconnect(socket));
+    // Explicit "leave" (user clicked a Leave Lobby button): unlike a dropped
+    // connection, this fully removes the player rather than just marking them
+    // offline, so they don't linger in the player list or leaderboard. If
+    // they were the host, hand hosting off to another connected player.
+    socket.on("leave_lobby", (_data, cb) => {
+        const lobby = lobbies.get(socket.data.lobbyCode);
+        if (lobby) {
+            const player = lobby.players.get(socket.data.playerId);
+            if (player) {
+                lobby.players.delete(player.id);
+                if (lobby.hostId === player.id) {
+                    const next = connectedPlayers(lobby)[0];
+                    lobby.hostId = next ? next.id : null;
+                }
+                socket.leave(lobby.code);
+                maybeEndRoundEarly(lobby);
+                if (!destroyLobbyIfEmpty(lobby)) broadcastLobbyUpdate(lobby);
+            }
+        }
+        socket.data.lobbyCode = null;
+        socket.data.playerId = null;
+        cb && cb({ ok: true });
+    });
+
     socket.on("disconnect", () => handleDisconnect(socket));
 
     function handleDisconnect(socket) {
