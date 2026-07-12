@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>TGLdle - Multiplayer</title>
+    <title>TGLdle - VS</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
     <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
@@ -466,6 +466,13 @@
             const challengeCache = useRef(null);
             const challengeCachePromise = useRef(null);
 
+            // The socket setup effect below only runs once on mount, so its
+            // closures would otherwise only ever see the initial (null)
+            // session. This ref lets the connect/reconnect handler always
+            // read whatever session is current at the moment it fires.
+            const sessionRef = useRef(null);
+            useEffect(() => { sessionRef.current = session; }, [session]);
+
             const loadCache = () => {
                 if (challengeCachePromise.current) return challengeCachePromise.current;
                 challengeCachePromise.current = loadAllChallenges(4).then(c => { challengeCache.current = c; return c; });
@@ -492,6 +499,31 @@
                     clearTimeout(slowTimer);
                     setConnected(true);
                     setConnState("connected");
+
+                    // Runs on first connect AND every reconnect - this is what
+                    // resyncs a player who dropped mid-countdown/round/reveal
+                    // and would otherwise be stuck on a stale screen forever,
+                    // since one-off broadcast events they missed never replay.
+                    const toRejoin = sessionRef.current || loadSession();
+                    if (toRejoin) {
+                        socket.emit("rejoin_lobby", toRejoin, (res) => {
+                            if (res.ok) {
+                                saveSession(toRejoin);
+                                setSession(toRejoin);
+                                setLobby(res.lobby);
+                                setCountdownMs(res.countdownMs != null ? res.countdownMs : null);
+                                setRound(res.roundInProgress || null);
+                                setHasGuessed(!!(res.roundInProgress && res.roundInProgress.hasGuessed));
+                                setMyGuessCorrect(false);
+                                setReveal(res.reveal || null);
+                                setEnded(res.ended || null);
+                            } else {
+                                clearSession();
+                                setSession(null);
+                                setLobby(null);
+                            }
+                        });
+                    }
                 });
                 socket.on("disconnect", () => {
                     setConnected(false);
@@ -543,26 +575,6 @@
                 });
                 socket.on("lobby_error", (data) => setError(data.message));
 
-                // Attempt to restore a previous session (e.g. page refresh mid-game)
-                const saved = loadSession();
-                if (saved) {
-                    socket.emit("rejoin_lobby", saved, (res) => {
-                        if (res.ok) {
-                            setSession(saved);
-                            setLobby(res.lobby);
-                            if (res.roundInProgress) {
-                                setRound(res.roundInProgress);
-                                setHasGuessed(!!res.roundInProgress.hasGuessed);
-                            }
-                            if (res.ended) {
-                                setEnded(res.ended);
-                            }
-                        } else {
-                            clearSession();
-                        }
-                    });
-                }
-
                 return () => {
                     clearTimeout(slowTimer);
                     socket.disconnect();
@@ -588,6 +600,11 @@
                     saveSession(s);
                     setSession(s);
                     setLobby(res.lobby);
+                    setCountdownMs(res.countdownMs != null ? res.countdownMs : null);
+                    setRound(res.roundInProgress || null);
+                    setHasGuessed(!!(res.roundInProgress && res.roundInProgress.hasGuessed));
+                    setReveal(res.reveal || null);
+                    setEnded(res.ended || null);
                 });
             };
 
