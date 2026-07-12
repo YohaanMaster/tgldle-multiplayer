@@ -105,6 +105,8 @@ function makeLobby({ hostName, minTier, roundMode, roundCount, roundDurationMs, 
         players: new Map(), // playerId -> player
         usedChallengeIds: new Set(),
         currentRound: null, // { index, target, startedAt, duration, guesses: Map(playerId -> guess) }
+        currentReveal: null, // snapshot of the last round_reveal payload, kept until the next round starts
+        countdownEndsAt: null, // timestamp the current countdown finishes, so late joiners can compute remaining ms
         roundIndex: 0,
         timer: null,
         createdAt: Date.now(),
@@ -161,6 +163,35 @@ function connectedPlayers(lobby) {
     return Array.from(lobby.players.values()).filter((p) => p.connected);
 }
 
+// Snapshot of "whatever is currently happening" in a lobby, handed to anyone
+// joining or rejoining so their client can render the right screen instead of
+// waiting for a broadcast event they may have missed entirely (e.g. joining
+// mid-countdown, or reconnecting partway through a round/reveal).
+function resyncPayload(lobby, player) {
+    const payload = {};
+    if (lobby.state === "countdown" && lobby.countdownEndsAt) {
+        payload.countdownMs = Math.max(0, lobby.countdownEndsAt - Date.now());
+    }
+    if (lobby.state === "round" && lobby.currentRound) {
+        payload.roundInProgress = {
+            roundIndex: lobby.currentRound.index,
+            totalRounds: lobby.roundCount,
+            duration: lobby.currentRound.duration,
+            startedAt: lobby.currentRound.startedAt,
+            intel: ChallengeUtils.sanitizeChallengeForRound(lobby.currentRound.target),
+            submissions: lobby.currentRound.submissions,
+            hasGuessed: player ? player.hasGuessedThisRound : false,
+        };
+    }
+    if (lobby.state === "reveal" && lobby.currentReveal) {
+        payload.reveal = lobby.currentReveal;
+    }
+    if (lobby.state === "ended") {
+        payload.ended = { standings: publicLobbyState(lobby).players };
+    }
+    return payload;
+}
+
 function broadcastLobbyUpdate(lobby) {
     io.to(lobby.code).emit("lobby_update", publicLobbyState(lobby));
 }
@@ -187,6 +218,8 @@ function destroyLobbyIfEmpty(lobby) {
 
 async function beginCountdown(lobby) {
     lobby.state = "countdown";
+    lobby.currentReveal = null;
+    lobby.countdownEndsAt = Date.now() + COUNTDOWN_MS;
     io.to(lobby.code).emit("round_countdown", { ms: COUNTDOWN_MS });
     broadcastLobbyUpdate(lobby);
 
@@ -234,6 +267,7 @@ async function startRound(lobby) {
         submissions,
     };
     lobby.state = "round";
+    lobby.countdownEndsAt = null;
 
     io.to(lobby.code).emit("round_start", {
         roundIndex: lobby.roundIndex,
@@ -267,7 +301,7 @@ function endRound(lobby) {
 
     lobby.state = "reveal";
 
-    io.to(lobby.code).emit("round_reveal", {
+    const revealPayload = {
         roundIndex: round.index,
         target: {
             name: ChallengeUtils.formatChallengeName(target),
@@ -283,7 +317,10 @@ function endRound(lobby) {
             points: g.points,
         })),
         submissions: round.submissions,
-    });
+    };
+    lobby.currentReveal = revealPayload;
+
+    io.to(lobby.code).emit("round_reveal", revealPayload);
     broadcastLobbyUpdate(lobby);
     lobby.currentRound = null;
 
@@ -299,6 +336,7 @@ function finishGame(lobby) {
     clearLobbyTimer(lobby);
     lobby.state = "ended";
     lobby.currentRound = null;
+    lobby.currentReveal = null;
     io.to(lobby.code).emit("game_ended", { standings: publicLobbyState(lobby).players });
     broadcastLobbyUpdate(lobby);
 }
@@ -347,7 +385,7 @@ io.on("connection", (socket) => {
     socket.on("join_lobby", async ({ code, name }, cb) => {
         const lobby = lobbies.get((code || "").toUpperCase());
         if (!lobby) return cb({ ok: false, error: "Lobby not found." });
-        if (lobby.state !== "lobby") return cb({ ok: false, error: "This lobby has already started." });
+        if (lobby.state === "ended") return cb({ ok: false, error: "This game has already ended." });
 
         const player = makePlayer(name);
         player.socketId = socket.id;
@@ -357,7 +395,10 @@ io.on("connection", (socket) => {
         socket.data.lobbyCode = lobby.code;
         socket.data.playerId = player.id;
 
-        cb({ ok: true, code: lobby.code, playerId: player.id, token: player.token, lobby: publicLobbyState(lobby) });
+        const payload = { ok: true, code: lobby.code, playerId: player.id, token: player.token, lobby: publicLobbyState(lobby) };
+        Object.assign(payload, resyncPayload(lobby, player));
+
+        cb(payload);
         broadcastLobbyUpdate(lobby);
     });
 
@@ -374,20 +415,7 @@ io.on("connection", (socket) => {
         socket.data.playerId = player.id;
 
         const payload = { ok: true, code: lobby.code, playerId: player.id, token: player.token, lobby: publicLobbyState(lobby) };
-        if (lobby.state === "round" && lobby.currentRound) {
-            payload.roundInProgress = {
-                roundIndex: lobby.currentRound.index,
-                totalRounds: lobby.roundCount,
-                duration: lobby.currentRound.duration,
-                startedAt: lobby.currentRound.startedAt,
-                intel: ChallengeUtils.sanitizeChallengeForRound(lobby.currentRound.target),
-                submissions: lobby.currentRound.submissions,
-                hasGuessed: player.hasGuessedThisRound,
-            };
-        }
-        if (lobby.state === "ended") {
-            payload.ended = { standings: publicLobbyState(lobby).players };
-        }
+        Object.assign(payload, resyncPayload(lobby, player));
         cb(payload);
         broadcastLobbyUpdate(lobby);
     });
