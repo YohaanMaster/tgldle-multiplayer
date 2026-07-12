@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>TGLdle - Multiplayer</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/shared/challengeUtils.js"></script>
+    <style>
+        body { margin: 0; padding: 0; background-color: #0a0a0f; font-family: "JetBrains Mono", "Fira Code", Consolas, Monaco, monospace; } * { font-family: inherit;}
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+        .animate-fade-in { animation: fadeIn 0.3s ease-out forwards; }
+        @keyframes pulse-ring { 0% { transform: scale(0.9); opacity: 0.6; } 100% { transform: scale(1.4); opacity: 0; } }
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #0f1018; }
+        ::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
+    </style>
+</head>
+<body class="text-slate-200 min-h-screen flex flex-col items-center p-6 lg:p-12">
+    <div id="root" class="w-full max-w-5xl"></div>
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+        const { getTierColor, formatChallengeName, loadAllChallenges, searchChallenges } = window.ChallengeUtils;
+
+        // Point this at wherever your main TGLdle site (index.html) is hosted,
+        // so players can get back to solo play from here.
+        const SOLO_URL = "https://www.tgldle.gay/";
+
+        const STORAGE_KEY = "tgldle_mp_session";
+
+        function saveSession(session) {
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(session)); } catch (e) {}
+        }
+        function loadSession() {
+            try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"); } catch (e) { return null; }
+        }
+        function clearSession() {
+            try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+        }
+
+        function TierBadge({ tier }) {
+            const color = getTierColor(tier);
+            return (
+                <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl font-black text-sm shadow-inner"
+                    style={{ backgroundColor: color + "22", color: color, border: `1px solid ${color}55` }}>
+                    {tier ?? "?"}
+                </span>
+            );
+        }
+
+        function Leaderboard({ players, answeredStatus, myId }) {
+            return (
+                <div className="bg-[#1b1c2b] border border-white/5 rounded-3xl p-6 shadow-2xl">
+                    <h2 className="text-xs font-black text-slate-500 uppercase tracking-[0.2em] mb-4">Leaderboard</h2>
+                    <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                        {players.map((p, i) => {
+                            // undefined = hasn't answered yet this round, true = answered correctly, false = answered wrong
+                            const status = answeredStatus ? answeredStatus[p.id] : undefined;
+                            const hasAnswered = status !== undefined;
+                            const rowClasses = hasAnswered
+                                ? (status ? "bg-emerald-500/10 border-emerald-500/40" : "bg-red-500/10 border-red-500/40")
+                                : (p.id === myId ? "bg-pink-500/10 border-pink-500/30" : "bg-[#0f1018] border-white/5");
+                            const nameClasses = hasAnswered
+                                ? (status ? "text-emerald-300" : "text-red-300")
+                                : (p.connected ? "text-slate-200" : "text-slate-600 italic");
+                            return (
+                                <div key={p.id} className={`flex items-center justify-between px-4 py-3 rounded-xl border transition-colors ${rowClasses}`}>
+                                    <div className="flex items-center gap-3 min-w-0">
+                                        <span className="text-slate-500 font-black text-sm w-5 shrink-0">{i + 1}</span>
+                                        <span className={`font-bold truncate ${nameClasses}`}>
+                                            {p.name}{p.isHost ? " 👑" : ""}{!p.connected ? " (offline)" : ""}
+                                        </span>
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                        {p.lastRoundPoints != null && (
+                                            <span className={`text-xs font-black px-2 py-0.5 rounded ${p.lastRoundPoints > 0 ? "bg-emerald-500/20 text-emerald-400" : "bg-red-500/20 text-red-400"}`}>
+                                                {p.lastRoundPoints > 0 ? `+${p.lastRoundPoints}` : "+0"}
+                                            </span>
+                                        )}
+                                        <span className="font-black text-lg text-white">{p.score}</span>
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            );
+        }
+
+        function Timer({ startedAt, duration }) {
+            const [remaining, setRemaining] = useState(duration);
+            useEffect(() => {
+                let raf;
+                const tick = () => {
+                    const left = Math.max(0, duration - (Date.now() - startedAt));
+                    setRemaining(left);
+                    if (left > 0) raf = requestAnimationFrame(tick);
+                };
+                tick();
+                return () => cancelAnimationFrame(raf);
+            }, [startedAt, duration]);
+
+            const frac = remaining / duration;
+            const seconds = (remaining / 1000).toFixed(1);
+            const color = frac > 0.5 ? "#4ade80" : frac > 0.2 ? "#facc15" : "#f87171";
+
+            return (
+                <div className="mb-6">
+                    <div className="flex justify-between items-center mb-2">
+                        <span className="text-xs font-black text-slate-500 uppercase tracking-widest">Time remaining</span>
+                        <span className="text-2xl font-black" style={{ color }}>{seconds}s</span>
+                    </div>
+                    <div className="w-full h-3 bg-[#0f1018] rounded-full overflow-hidden border border-white/5">
+                        <div className="h-full rounded-full transition-all duration-100 linear" style={{ width: `${frac * 100}%`, backgroundColor: color }}></div>
+                    </div>
+                </div>
+            );
+        }
+
+        function LandingScreen({ onCreate, onJoin, error }) {
+            const [mode, setMode] = useState(null); // null | 'create' | 'join'
+            const [name, setName] = useState("");
+            const [code, setCode] = useState("");
+            const [minTier, setMinTier] = useState(8);
+            const [roundMode, setRoundMode] = useState("fixed");
+            const [roundCount, setRoundCount] = useState(10);
+            const [roundDurationMs, setRoundDurationMs] = useState(10000);
+            const [guessMode, setGuessMode] = useState("single");
+
+            const SPEED_OPTIONS = [
+                { ms: 10000, emoji: "🐆", label: "Cheetah", title: "10 seconds" },
+                { ms: 30000, emoji: "🐇", label: "Rabbit", title: "30 seconds" },
+                { ms: 60000, emoji: "🐢", label: "Turtle", title: "60 seconds" },
+            ];
+
+            return (
+                <div className="w-full max-w-md mx-auto mt-16 animate-fade-in">
+                    <h1 className="text-5xl font-black tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500 drop-shadow-md text-center mb-2">TGLdle</h1>
+                    <p className="text-slate-500 text-center font-bold uppercase tracking-widest text-xs mb-3">Multiplayer</p>
+                    <p className="text-center mb-8">
+                        <a href={SOLO_URL} className="text-xs text-slate-500 hover:text-pink-400 underline underline-offset-2 transition-colors">play the original</a>
+                    </p>
+
+                    {error && <div className="mb-6 p-4 bg-red-500/10 border border-red-500/30 rounded-xl text-red-300 text-sm font-medium">{error}</div>}
+
+                    {!mode && (
+                        <div className="flex flex-col gap-4">
+                            <button onClick={() => setMode("create")} className="px-6 py-5 bg-pink-600 hover:bg-pink-500 rounded-2xl font-black uppercase tracking-widest text-sm shadow-[0_0_20px_rgba(236,72,153,0.4)] transition-all hover:scale-105">Create Lobby</button>
+                            <button onClick={() => setMode("join")} className="px-6 py-5 bg-[#1b1c2b] border border-white/10 hover:border-pink-500/40 rounded-2xl font-black uppercase tracking-widest text-sm transition-all">Join Lobby</button>
+                        </div>
+                    )}
+
+                    {mode === "create" && (
+                        <div className="flex flex-col gap-5 bg-[#1b1c2b] border border-white/5 rounded-3xl p-8 shadow-2xl">
+                            <div>
+                                <label className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2 block">Your name</label>
+                                <input value={name} onChange={e => setName(e.target.value)} maxLength={24} placeholder="e.g. lisalawr" className="w-full bg-[#0f1018] border-2 border-white/5 focus:border-pink-500/50 rounded-xl px-4 py-3 font-medium focus:outline-none" />
+                            </div>
+                            <div>
+                                <label className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2 block">Minimum tier</label>
+                                <div className="flex gap-2">
+                                    {[4, 8, 11].map(t => (
+                                        <button key={t} onClick={() => setMinTier(t)} className={`flex-1 px-3 py-2 rounded-lg text-xs font-black uppercase transition-colors ${minTier === t ? "bg-pink-500 text-white" : "bg-[#0f1018] text-slate-500 hover:text-slate-300"}`}>T{t}+</button>
+                                    ))}
+                                </div>
+                            </div>
+                            <div>
+                                <label className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2 block">Time per round</label>
+                                <div className="flex gap-2">
+                                    {SPEED_OPTIONS.map(opt => (
+                                        <button
+                                            key={opt.ms}
+                                            type="button"
+                                            title={opt.title}
+                                            onClick={() => setRoundDurationMs(opt.ms)}
+                                            className={`flex-1 py-3 rounded-lg text-2xl leading-none transition-colors ${roundDurationMs === opt.ms ? "bg-pink-500" : "bg-[#0f1018] hover:bg-white/5"}`}
+                                        >
+                                            {opt.emoji}
+                                        </button>
+                                    ))}
+                                </div>
+                                <p className="text-xs text-slate-500 mt-2 text-center">{SPEED_OPTIONS.find(o => o.ms === roundDurationMs).title} per round</p>
+                            </div>
+                            <div>
+                                <label className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2 block">Guesses per round</label>
+                                <div className="flex gap-2">
+                                    <button onClick={() => setGuessMode("single")} className={`flex-1 px-3 py-2 rounded-lg text-xs font-black uppercase transition-colors ${guessMode === "single" ? "bg-pink-500 text-white" : "bg-[#0f1018] text-slate-500 hover:text-slate-300"}`}>One guess</button>
+                                    <button onClick={() => setGuessMode("unlimited")} className={`flex-1 px-3 py-2 rounded-lg text-xs font-black uppercase transition-colors ${guessMode === "unlimited" ? "bg-pink-500 text-white" : "bg-[#0f1018] text-slate-500 hover:text-slate-300"}`}>Unlimited</button>
+                                </div>
+                            </div>
+                            <div>
+                                <label className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2 block">Round mode</label>
+                                <div className="flex gap-2 mb-3">
+                                    <button onClick={() => setRoundMode("fixed")} className={`flex-1 px-3 py-2 rounded-lg text-xs font-black uppercase transition-colors ${roundMode === "fixed" ? "bg-pink-500 text-white" : "bg-[#0f1018] text-slate-500 hover:text-slate-300"}`}>Fixed rounds</button>
+                                    <button onClick={() => setRoundMode("unlimited")} className={`flex-1 px-3 py-2 rounded-lg text-xs font-black uppercase transition-colors ${roundMode === "unlimited" ? "bg-pink-500 text-white" : "bg-[#0f1018] text-slate-500 hover:text-slate-300"}`}>Unlimited</button>
+                                </div>
+                                {roundMode === "fixed" ? (
+                                    <input type="number" min={1} max={50} value={roundCount} onChange={e => setRoundCount(e.target.value)} className="w-full bg-[#0f1018] border-2 border-white/5 focus:border-pink-500/50 rounded-xl px-4 py-3 font-medium focus:outline-none" />
+                                ) : (
+                                    <p className="text-xs text-slate-500 italic">Rounds keep going until you (the host) end the game.</p>
+                                )}
+                            </div>
+                            <div className="flex gap-3 mt-2">
+                                <button onClick={() => setMode(null)} className="px-4 py-3 bg-[#0f1018] rounded-xl text-xs font-black uppercase tracking-widest text-slate-400">Back</button>
+                                <button disabled={!name.trim()} onClick={() => onCreate({ name: name.trim(), minTier, roundMode, roundCount: parseInt(roundCount, 10), roundDurationMs, guessMode })} className="flex-1 px-4 py-3 bg-pink-600 hover:bg-pink-500 disabled:opacity-40 disabled:hover:bg-pink-600 rounded-xl text-xs font-black uppercase tracking-widest">Create</button>
+                            </div>
+                        </div>
+                    )}
+
+                    {mode === "join" && (
+                        <div className="flex flex-col gap-5 bg-[#1b1c2b] border border-white/5 rounded-3xl p-8 shadow-2xl">
+                            <div>
+                                <label className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2 block">Your name</label>
+                                <input value={name} onChange={e => setName(e.target.value)} maxLength={24} placeholder="e.g. quogias" className="w-full bg-[#0f1018] border-2 border-white/5 focus:border-pink-500/50 rounded-xl px-4 py-3 font-medium focus:outline-none" />
+                            </div>
+                            <div>
+                                <label className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2 block">Lobby code</label>
+                                <input value={code} onChange={e => setCode(e.target.value.toUpperCase())} maxLength={5} placeholder="ABCDE" className="w-full bg-[#0f1018] border-2 border-white/5 focus:border-pink-500/50 rounded-xl px-4 py-3 font-black uppercase tracking-[0.3em] text-center text-xl focus:outline-none" />
+                            </div>
+                            <div className="flex gap-3 mt-2">
+                                <button onClick={() => setMode(null)} className="px-4 py-3 bg-[#0f1018] rounded-xl text-xs font-black uppercase tracking-widest text-slate-400">Back</button>
+                                <button disabled={!name.trim() || code.length < 5} onClick={() => onJoin({ name: name.trim(), code })} className="flex-1 px-4 py-3 bg-pink-600 hover:bg-pink-500 disabled:opacity-40 disabled:hover:bg-pink-600 rounded-xl text-xs font-black uppercase tracking-widest">Join</button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        function WaitingRoom({ lobby, myId, onStart }) {
+            const isHost = lobby.hostId === myId;
+            const SPEED_EMOJI = { 10000: "🐆", 30000: "🐇", 60000: "🐢" };
+            return (
+                <div className="w-full max-w-xl mx-auto mt-12 animate-fade-in">
+                    <div className="text-center mb-8">
+                        <p className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2">Lobby code</p>
+                        <div className="text-6xl font-black tracking-[0.2em] text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500">{lobby.code}</div>
+                        <p className="text-slate-500 text-sm mt-3">Share this code so others can join</p>
+                    </div>
+
+                    <div className="bg-[#1b1c2b] border border-white/5 rounded-3xl p-6 shadow-2xl mb-6">
+                        <div className="flex flex-wrap justify-between gap-2 text-xs font-bold text-slate-400 mb-4 uppercase tracking-widest">
+                            <span>T{lobby.minTier}+</span>
+                            <span>{lobby.roundMode === "fixed" ? `${lobby.roundCount} rounds` : "Unlimited rounds"}</span>
+                            <span title={`${(lobby.roundDurationMs || 10000) / 1000} seconds per round`}>{SPEED_EMOJI[lobby.roundDurationMs] || "🐆"} {(lobby.roundDurationMs || 10000) / 1000}s</span>
+                            <span>{lobby.guessMode === "unlimited" ? "Unlimited guesses" : "One guess"}</span>
+                        </div>
+                        <div className="space-y-2">
+                            {lobby.players.map(p => (
+                                <div key={p.id} className="flex items-center justify-between px-4 py-3 bg-[#0f1018] rounded-xl border border-white/5">
+                                    <span className="font-bold">{p.name}{p.isHost ? " 👑" : ""}</span>
+                                    {!p.connected && <span className="text-xs text-slate-600 italic">offline</span>}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+
+                    {isHost ? (
+                        <button onClick={onStart} className="w-full px-6 py-5 bg-pink-600 hover:bg-pink-500 rounded-2xl font-black uppercase tracking-widest text-sm shadow-[0_0_20px_rgba(236,72,153,0.4)] transition-all hover:scale-105">Start Game</button>
+                    ) : (
+                        <p className="text-center text-slate-500 font-medium text-sm">Waiting for the host to start the game...</p>
+                    )}
+                </div>
+            );
+        }
+
+        function CountdownScreen({ ms }) {
+            const [n, setN] = useState(Math.ceil(ms / 1000));
+            useEffect(() => {
+                const iv = setInterval(() => setN(v => Math.max(0, v - 1)), 1000);
+                return () => clearInterval(iv);
+            }, []);
+            return (
+                <div className="flex flex-col items-center justify-center mt-32 gap-4 animate-fade-in">
+                    <div className="text-8xl font-black text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500">{n || "Go!"}</div>
+                    <div className="text-slate-500 font-medium tracking-widest uppercase text-sm">Get ready...</div>
+                </div>
+            );
+        }
+
+        function RoundScreen({ round, cache, minTier, onGuess, hasGuessed, myGuessCorrect }) {
+            const [query, setQuery] = useState("");
+            const [results, setResults] = useState([]);
+            const [wrongFlash, setWrongFlash] = useState(false);
+            const searchTimeout = useRef(null);
+            const wrongFlashTimeout = useRef(null);
+
+            const search = (q) => {
+                setQuery(q);
+                setWrongFlash(false);
+                if (searchTimeout.current) clearTimeout(searchTimeout.current);
+                if (q.length < 2) { setResults([]); return; }
+                searchTimeout.current = setTimeout(() => {
+                    setResults(searchChallenges(cache, q, minTier, 20));
+                }, 120);
+            };
+
+            // onGuess resolves with the server's ack ({ ok, correct, locked }).
+            // In unlimited-guess lobbies a wrong guess comes back unlocked, so
+            // this clears the input for another try and flashes a brief
+            // "wrong" indicator instead of switching to the locked-in state.
+            const handleGuess = async (r) => {
+                setQuery("");
+                setResults([]);
+                const res = await onGuess(r);
+                if (res && res.ok && !res.correct && !res.locked) {
+                    setWrongFlash(true);
+                    if (wrongFlashTimeout.current) clearTimeout(wrongFlashTimeout.current);
+                    wrongFlashTimeout.current = setTimeout(() => setWrongFlash(false), 1500);
+                }
+            };
+
+            return (
+                <div className="w-full grid lg:grid-cols-12 gap-6 animate-fade-in">
+                    <div className="lg:col-span-7 flex flex-col gap-6">
+                        <div className="bg-[#1b1c2b] border border-white/5 rounded-3xl p-8 shadow-2xl">
+                            <Timer startedAt={round.startedAt} duration={round.duration} />
+
+                            <div className="flex items-center gap-4 mb-6">
+                                <TierBadge tier={round.intel.tier} />
+                                <div>
+                                    <p className="text-xs font-black text-slate-500 uppercase tracking-widest">First added</p>
+                                    <p className="font-bold">{round.intel.addedDate}</p>
+                                </div>
+                            </div>
+
+                            {hasGuessed ? (
+                                <div className={`p-6 rounded-2xl border-2 flex flex-col items-center gap-2 ${myGuessCorrect ? "bg-emerald-500/10 border-emerald-500/30" : "bg-[#0f1018] border-white/10"}`}>
+                                    <p className="font-black uppercase tracking-widest text-sm text-slate-300">Guess locked in</p>
+                                    <p className="text-slate-500 text-xs">Waiting for the round to end...</p>
+                                </div>
+                            ) : (
+                                <div className="relative">
+                                    {wrongFlash && (
+                                        <div className="mb-4 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-sm font-bold text-center animate-fade-in">
+                                            ✗ Not quite — try again!
+                                        </div>
+                                    )}
+                                    <input value={query} onChange={e => search(e.target.value)} autoFocus className="w-full bg-[#0f1018] border-2 border-white/5 focus:border-pink-500/50 rounded-2xl px-6 py-5 text-lg font-medium focus:outline-none placeholder:text-slate-600" placeholder="Start typing a map name..." />
+                                    {results.length > 0 && (
+                                        <div className="absolute z-20 w-full mt-3 bg-[#12131c] rounded-2xl overflow-hidden max-h-72 overflow-y-auto border border-white/10 shadow-2xl">
+                                            {results.map(r => (
+                                                <button key={r.id} onClick={() => handleGuess(r)} className="block w-full text-left px-6 py-4 text-base font-medium hover:bg-pink-500/10 hover:text-pink-100 border-b border-white/5 last:border-0">{formatChallengeName(r)}</button>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                    <div className="lg:col-span-5 flex flex-col gap-6">
+                        <Leaderboard players={round.leaderboardPlayers} answeredStatus={round.answeredStatus} myId={round.myId} />
+                        <ClearHistory submissions={round.submissions} />
+                    </div>
+                </div>
+            );
+        }
+
+        function ClearHistory({ submissions }) {
+            const list = submissions || [];
+            return (
+                <div className="bg-[#1b1c2b] border border-white/5 rounded-3xl p-6 shadow-2xl flex flex-col flex-grow min-h-[240px] max-h-[420px]">
+                    <div className="flex justify-between items-end mb-4 shrink-0">
+                        <h2 className="text-xs font-black text-slate-500 uppercase tracking-[0.2em]">Clear History</h2>
+                        <div className="px-3 py-1 bg-pink-500/10 border border-pink-500/20 text-pink-400 text-sm font-black rounded-lg">{list.length} Total</div>
+                    </div>
+                    <div className="overflow-y-auto pr-1 space-y-2 flex-grow">
+                        {list.length === 0 && (
+                            <div className="text-sm text-slate-500 italic p-4 text-center bg-[#0f1018] rounded-xl border border-white/5">No clears recorded yet.</div>
+                        )}
+                        {list.map((s, i) => (
+                            <div key={i} className="flex justify-between items-center bg-[#0f1018] px-4 py-3 rounded-xl border border-white/5">
+                                <span className="font-bold text-slate-200 truncate pr-4">{s.playerName}</span>
+                                <span className="text-xs text-slate-500 shrink-0 font-mono font-medium tracking-wider bg-black/20 px-2 py-1 rounded">{s.date || "Unknown"}</span>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        }
+
+        function RevealScreen({ reveal, leaderboardPlayers, myId }) {
+            return (
+                <div className="w-full grid lg:grid-cols-12 gap-6 animate-fade-in">
+                    <div className="lg:col-span-5 flex flex-col gap-6">
+                        <div className="bg-[#1b1c2b] border border-white/5 rounded-3xl p-8 shadow-2xl text-center">
+                            <p className="text-xs font-black text-slate-500 uppercase tracking-widest mb-3">The answer was</p>
+                            <div className="flex items-center justify-center gap-3 mb-1">
+                                <TierBadge tier={reveal.target.tier} />
+                                <p className="text-3xl font-black text-white">{reveal.target.name}</p>
+                            </div>
+                        </div>
+                        <ClearHistory submissions={reveal.submissions} />
+                    </div>
+                    <div className="lg:col-span-7 flex flex-col gap-6">
+                        <div className="bg-[#1b1c2b] border border-white/5 rounded-3xl p-6 shadow-2xl">
+                            <h3 className="text-xs font-black text-slate-500 uppercase tracking-widest mb-4">This round</h3>
+                            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                                {reveal.guesses.length === 0 && <p className="text-sm text-slate-500 italic">Nobody guessed in time.</p>}
+                                {reveal.guesses.map((g, i) => (
+                                    <div key={g.playerId} className={`flex justify-between items-center px-4 py-3 rounded-xl border ${g.correct ? "bg-emerald-500/10 border-emerald-500/30" : "bg-[#0f1018] border-white/5"}`}>
+                                        <div className="min-w-0">
+                                            <p className="font-bold truncate">{g.playerName}</p>
+                                            <p className="text-xs text-slate-500 truncate">{g.guessName} · {(g.elapsedMs / 1000).toFixed(1)}s</p>
+                                        </div>
+                                        <span className={`font-black shrink-0 ml-3 ${g.correct ? "text-emerald-400" : "text-red-400"}`}>+{g.points}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                        <Leaderboard players={leaderboardPlayers} answeredStatus={null} myId={myId} />
+                    </div>
+                </div>
+            );
+        }
+
+        function EndedScreen({ standings, myId, isHost }) {
+            return (
+                <div className="w-full max-w-xl mx-auto mt-8 animate-fade-in">
+                    <h2 className="text-4xl font-black uppercase tracking-widest text-center mb-8 text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500">Final Standings</h2>
+                    <div className="space-y-3">
+                        {standings.map((p, i) => (
+                            <div key={p.id} className={`flex items-center justify-between px-6 py-5 rounded-2xl border-2 ${i === 0 ? "bg-yellow-500/10 border-yellow-500/40" : p.id === myId ? "bg-pink-500/10 border-pink-500/30" : "bg-[#1b1c2b] border-white/5"}`}>
+                                <div className="flex items-center gap-4">
+                                    <span className="text-2xl font-black w-8 text-slate-400">{i + 1}</span>
+                                    <span className="font-bold text-lg">{p.name}{p.isHost ? " 👑" : ""}</span>
+                                </div>
+                                <span className="text-2xl font-black text-white">{p.score}</span>
+                            </div>
+                        ))}
+                    </div>
+                    <div className="text-center mt-10">
+                        <a href="/tgldle-multiplayer.html" className="inline-block px-8 py-4 bg-pink-600 hover:bg-pink-500 text-white rounded-xl text-sm uppercase font-black tracking-widest transition-all">New Lobby</a>
+                    </div>
+                </div>
+            );
+        }
+
+        function App() {
+            const socketRef = useRef(null);
+            const [connected, setConnected] = useState(false);
+            const [session, setSession] = useState(null); // { code, playerId, token }
+            const [lobby, setLobby] = useState(null); // public lobby state from server
+            const [error, setError] = useState("");
+            const [round, setRound] = useState(null); // { startedAt, duration, intel, myGuessedId }
+            const [hasGuessed, setHasGuessed] = useState(false);
+            const [myGuessCorrect, setMyGuessCorrect] = useState(false);
+            const [countdownMs, setCountdownMs] = useState(null);
+            const [reveal, setReveal] = useState(null);
+            const [ended, setEnded] = useState(null);
+            const [answeredStatus, setAnsweredStatus] = useState({}); // playerId -> true (correct) | false (wrong)
+
+            const challengeCache = useRef(null);
+            const challengeCachePromise = useRef(null);
+
+            const loadCache = () => {
+                if (challengeCachePromise.current) return challengeCachePromise.current;
+                challengeCachePromise.current = loadAllChallenges(4).then(c => { challengeCache.current = c; return c; });
+                return challengeCachePromise.current;
+            };
+
+            useEffect(() => {
+                loadCache();
+                const socket = io();
+                socketRef.current = socket;
+
+                socket.on("connect", () => setConnected(true));
+                socket.on("disconnect", () => setConnected(false));
+
+                socket.on("lobby_update", (state) => {
+                    setLobby(state);
+                    if (state.state === "lobby") { setRound(null); setReveal(null); setEnded(null); setAnsweredStatus({}); }
+                });
+                socket.on("round_countdown", ({ ms }) => {
+                    setCountdownMs(ms);
+                    setRound(null);
+                    setReveal(null);
+                    setHasGuessed(false);
+                    setAnsweredStatus({});
+                });
+                socket.on("round_start", (data) => {
+                    setCountdownMs(null);
+                    setReveal(null);
+                    setHasGuessed(false);
+                    setMyGuessCorrect(false);
+                    setAnsweredStatus({});
+                    setRound(data);
+                });
+                socket.on("player_answered", ({ playerId, correct }) => {
+                    setAnsweredStatus(prev => ({ ...prev, [playerId]: correct }));
+                });
+                socket.on("round_reveal", (data) => {
+                    setRound(null);
+                    setReveal(data);
+                });
+                socket.on("game_ended", (data) => {
+                    setReveal(null);
+                    setEnded(data);
+                });
+                socket.on("lobby_error", (data) => setError(data.message));
+
+                // Attempt to restore a previous session (e.g. page refresh mid-game)
+                const saved = loadSession();
+                if (saved) {
+                    socket.emit("rejoin_lobby", saved, (res) => {
+                        if (res.ok) {
+                            setSession(saved);
+                            setLobby(res.lobby);
+                            if (res.roundInProgress) {
+                                setRound(res.roundInProgress);
+                                setHasGuessed(!!res.roundInProgress.hasGuessed);
+                            }
+                        } else {
+                            clearSession();
+                        }
+                    });
+                }
+
+                return () => socket.disconnect();
+            }, []);
+
+            const createLobby = ({ name, minTier, roundMode, roundCount, roundDurationMs, guessMode }) => {
+                setError("");
+                socketRef.current.emit("create_lobby", { name, minTier, roundMode, roundCount, roundDurationMs, guessMode }, (res) => {
+                    if (!res.ok) return setError(res.error);
+                    const s = { code: res.code, playerId: res.playerId, token: res.token };
+                    saveSession(s);
+                    setSession(s);
+                    setLobby(res.lobby);
+                });
+            };
+
+            const joinLobby = ({ name, code }) => {
+                setError("");
+                socketRef.current.emit("join_lobby", { name, code }, (res) => {
+                    if (!res.ok) return setError(res.error);
+                    const s = { code: res.code, playerId: res.playerId, token: res.token };
+                    saveSession(s);
+                    setSession(s);
+                    setLobby(res.lobby);
+                });
+            };
+
+            const startGame = () => {
+                socketRef.current.emit("start_game", {}, (res) => { if (res && !res.ok) setError(res.error); });
+            };
+
+            const submitGuess = (challenge) => {
+                return new Promise((resolve) => {
+                    socketRef.current.emit("submit_guess", { challengeId: challenge.id }, (res) => {
+                        if (res && res.ok) {
+                            if (res.correct) {
+                                setMyGuessCorrect(true);
+                                setHasGuessed(true);
+                            } else if (res.locked) {
+                                setHasGuessed(true);
+                            }
+                            // else: unlimited-guess lobby, wrong answer - stays unlocked so
+                            // RoundScreen can clear the input and let them try again.
+                        }
+                        resolve(res);
+                    });
+                });
+            };
+
+            const endGame = () => {
+                socketRef.current.emit("end_game", {}, (res) => { if (res && !res.ok) setError(res.error); });
+            };
+
+            if (!session || !lobby) {
+                return (
+                    <div className="w-full flex flex-col items-center">
+                        <LandingScreen onCreate={createLobby} onJoin={joinLobby} error={error} />
+                        {!connected && <p className="text-slate-600 text-xs mt-6">Connecting...</p>}
+                    </div>
+                );
+            }
+
+            const isHost = lobby.hostId === session.playerId;
+            const canEndEarly = isHost && lobby.roundMode === "unlimited" && lobby.state !== "lobby" && lobby.state !== "ended";
+
+            return (
+                <div className="w-full flex flex-col gap-6">
+                    <div className="flex justify-between items-center border-b border-white/5 pb-6">
+                        <div>
+                            <h1 className="text-3xl font-black tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500">TGLdle</h1>
+                            <p className="text-pink-500 font-bold tracking-widest uppercase text-xs mt-1">Lobby {lobby.code} · Round {lobby.roundIndex}{lobby.roundCount ? ` / ${lobby.roundCount}` : ""}</p>
+                        </div>
+                        {canEndEarly && (
+                            <button onClick={endGame} className="px-5 py-3 bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 rounded-xl text-xs font-black uppercase tracking-widest transition-colors">End Game</button>
+                        )}
+                    </div>
+
+                    {error && <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-xl text-red-300 text-sm font-medium">{error}</div>}
+
+                    {lobby.state === "lobby" && <WaitingRoom lobby={lobby} myId={session.playerId} onStart={startGame} />}
+                    {lobby.state === "countdown" && countdownMs != null && <CountdownScreen ms={countdownMs} />}
+                    {lobby.state === "round" && round && (
+                        <RoundScreen
+                            round={{ ...round, leaderboardPlayers: lobby.players, answeredStatus, myId: session.playerId }}
+                            cache={challengeCache.current || []}
+                            minTier={lobby.minTier}
+                            onGuess={submitGuess}
+                            hasGuessed={hasGuessed}
+                            myGuessCorrect={myGuessCorrect}
+                        />
+                    )}
+                    {lobby.state === "reveal" && reveal && <RevealScreen reveal={reveal} leaderboardPlayers={lobby.players} myId={session.playerId} />}
+                    {lobby.state === "ended" && ended && <EndedScreen standings={ended.standings} myId={session.playerId} isHost={isHost} />}
+                </div>
+            );
+        }
+
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+    <footer class="w-full text-center py-4 pointer-events-none mt-auto">
+        <p class="text-slate-500 text-sm">made by yohaan master (<span class="text-pink-500">_y0h</span>)</p>
+    </footer>
+</body>
+</html>
