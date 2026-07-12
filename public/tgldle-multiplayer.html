@@ -418,7 +418,7 @@
             );
         }
 
-        function EndedScreen({ standings, myId, isHost }) {
+        function EndedScreen({ standings, myId, isHost, onLeave }) {
             return (
                 <div className="w-full max-w-xl mx-auto mt-8 animate-fade-in">
                     <h2 className="text-4xl font-black uppercase tracking-widest text-center mb-8 text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500">Final Standings</h2>
@@ -434,15 +434,24 @@
                         ))}
                     </div>
                     <div className="text-center mt-10">
-                        <a href="/tgldle-multiplayer.html" className="inline-block px-8 py-4 bg-pink-600 hover:bg-pink-500 text-white rounded-xl text-sm uppercase font-black tracking-widest transition-all">New Lobby</a>
+                        <button onClick={onLeave} className="inline-block px-8 py-4 bg-pink-600 hover:bg-pink-500 text-white rounded-xl text-sm uppercase font-black tracking-widest transition-all hover:scale-105">New Lobby</button>
                     </div>
                 </div>
             );
         }
 
+        // Free-tier Render instances spin down after idling and can take
+        // 30-60s to wake back up on the next request. Without this, a user
+        // hitting a sleeping server just sees "Connecting..." forever with no
+        // explanation - this promotes that into a clearer, non-scary message
+        // after a few seconds, and reports a hard failure if it never lands.
+        const SLOW_CONNECT_MS = 6000;
+
         function App() {
             const socketRef = useRef(null);
             const [connected, setConnected] = useState(false);
+            // 'connecting' | 'slow' | 'error' | 'connected'
+            const [connState, setConnState] = useState("connecting");
             const [session, setSession] = useState(null); // { code, playerId, token }
             const [lobby, setLobby] = useState(null); // public lobby state from server
             const [error, setError] = useState("");
@@ -465,11 +474,42 @@
 
             useEffect(() => {
                 loadCache();
-                const socket = io();
+                const socket = io({
+                    timeout: 20000,
+                    reconnectionAttempts: Infinity,
+                    reconnectionDelay: 1000,
+                    reconnectionDelayMax: 5000,
+                });
                 socketRef.current = socket;
 
-                socket.on("connect", () => setConnected(true));
-                socket.on("disconnect", () => setConnected(false));
+                // Give the server a few seconds before assuming it's just
+                // asleep, rather than immediately alarming the user.
+                let slowTimer = setTimeout(() => {
+                    setConnState(prev => (prev === "connected" ? prev : "slow"));
+                }, SLOW_CONNECT_MS);
+
+                socket.on("connect", () => {
+                    clearTimeout(slowTimer);
+                    setConnected(true);
+                    setConnState("connected");
+                });
+                socket.on("disconnect", () => {
+                    setConnected(false);
+                    setConnState("connecting");
+                    clearTimeout(slowTimer);
+                    slowTimer = setTimeout(() => {
+                        setConnState(prev => (prev === "connected" ? prev : "slow"));
+                    }, SLOW_CONNECT_MS);
+                });
+                socket.on("connect_error", (err) => {
+                    console.error("Socket connect_error:", err && err.message);
+                    setConnected(false);
+                    setConnState(prev => (prev === "connected" ? prev : "slow"));
+                });
+                socket.io.on("reconnect_failed", () => {
+                    setConnected(false);
+                    setConnState("error");
+                });
 
                 socket.on("lobby_update", (state) => {
                     setLobby(state);
@@ -514,13 +554,19 @@
                                 setRound(res.roundInProgress);
                                 setHasGuessed(!!res.roundInProgress.hasGuessed);
                             }
+                            if (res.ended) {
+                                setEnded(res.ended);
+                            }
                         } else {
                             clearSession();
                         }
                     });
                 }
 
-                return () => socket.disconnect();
+                return () => {
+                    clearTimeout(slowTimer);
+                    socket.disconnect();
+                };
             }, []);
 
             const createLobby = ({ name, minTier, roundMode, roundCount, roundDurationMs, guessMode }) => {
@@ -571,11 +617,43 @@
                 socketRef.current.emit("end_game", {}, (res) => { if (res && !res.ok) setError(res.error); });
             };
 
+            const leaveLobby = () => {
+                const midGame = lobby && lobby.state !== "lobby" && lobby.state !== "ended";
+                if (midGame && !window.confirm("Leave this lobby? The game will carry on without you.")) return;
+
+                if (socketRef.current) socketRef.current.emit("leave_lobby", {}, () => {});
+                clearSession();
+                setSession(null);
+                setLobby(null);
+                setRound(null);
+                setReveal(null);
+                setEnded(null);
+                setError("");
+                setHasGuessed(false);
+                setMyGuessCorrect(false);
+                setAnsweredStatus({});
+                setCountdownMs(null);
+            };
+
             if (!session || !lobby) {
                 return (
                     <div className="w-full flex flex-col items-center">
                         <LandingScreen onCreate={createLobby} onJoin={joinLobby} error={error} />
-                        {!connected && <p className="text-slate-600 text-xs mt-6">Connecting...</p>}
+                        {!connected && (
+                            <div className="text-center mt-6 max-w-sm">
+                                {connState === "error" ? (
+                                    <p className="text-red-400 text-xs font-medium">
+                                        Couldn't reach the server. Check your connection, or an ad blocker/extension may be interfering — try disabling it or opening a private window.
+                                    </p>
+                                ) : connState === "slow" ? (
+                                    <p className="text-slate-500 text-xs font-medium">
+                                        Still connecting — the server may be waking up from sleep, this can take up to a minute on the first visit.
+                                    </p>
+                                ) : (
+                                    <p className="text-slate-600 text-xs">Connecting...</p>
+                                )}
+                            </div>
+                        )}
                     </div>
                 );
             }
@@ -590,9 +668,12 @@
                             <h1 className="text-3xl font-black tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500">TGLdle</h1>
                             <p className="text-pink-500 font-bold tracking-widest uppercase text-xs mt-1">Lobby {lobby.code} · Round {lobby.roundIndex}{lobby.roundCount ? ` / ${lobby.roundCount}` : ""}</p>
                         </div>
-                        {canEndEarly && (
-                            <button onClick={endGame} className="px-5 py-3 bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 rounded-xl text-xs font-black uppercase tracking-widest transition-colors">End Game</button>
-                        )}
+                        <div className="flex items-center gap-3">
+                            {canEndEarly && (
+                                <button onClick={endGame} className="px-5 py-3 bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 rounded-xl text-xs font-black uppercase tracking-widest transition-colors">End Game</button>
+                            )}
+                            <button onClick={leaveLobby} className="px-5 py-3 bg-[#1b1c2b] hover:bg-white/5 border border-white/10 text-slate-400 hover:text-slate-200 rounded-xl text-xs font-black uppercase tracking-widest transition-colors">Leave Lobby</button>
+                        </div>
                     </div>
 
                     {error && <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-xl text-red-300 text-sm font-medium">{error}</div>}
@@ -610,7 +691,7 @@
                         />
                     )}
                     {lobby.state === "reveal" && reveal && <RevealScreen reveal={reveal} leaderboardPlayers={lobby.players} myId={session.playerId} />}
-                    {lobby.state === "ended" && ended && <EndedScreen standings={ended.standings} myId={session.playerId} isHost={isHost} />}
+                    {lobby.state === "ended" && ended && <EndedScreen standings={ended.standings} myId={session.playerId} isHost={isHost} onLeave={leaveLobby} />}
                 </div>
             );
         }
