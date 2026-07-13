@@ -26,8 +26,6 @@
         const { useState, useEffect, useRef, useMemo } = React;
         const { getTierColor, formatChallengeName, loadAllChallenges, searchChallenges } = window.ChallengeUtils;
 
-        // Point this at wherever your main TGLdle site (index.html) is hosted,
-        // so players can get back to solo play from here.
         const SOLO_URL = "https://www.tgldle.gay/";
 
         const STORAGE_KEY = "tgldle_mp_session";
@@ -285,17 +283,27 @@
         function RoundScreen({ round, cache, minTier, onGuess, hasGuessed, myGuessCorrect }) {
             const [query, setQuery] = useState("");
             const [results, setResults] = useState([]);
+            const [highlightedIndex, setHighlightedIndex] = useState(0);
+            const resultRefs = useRef([]);
             const [wrongFlash, setWrongFlash] = useState(false);
             const searchTimeout = useRef(null);
             const wrongFlashTimeout = useRef(null);
 
+            // Keep the highlighted suggestion in view as it changes
+            useEffect(() => {
+                const el = resultRefs.current[highlightedIndex];
+                if (el) el.scrollIntoView({ block: "nearest" });
+            }, [highlightedIndex, results]);
+
             const search = (q) => {
                 setQuery(q);
                 setWrongFlash(false);
+                setHighlightedIndex(0);
                 if (searchTimeout.current) clearTimeout(searchTimeout.current);
                 if (q.length < 2) { setResults([]); return; }
                 searchTimeout.current = setTimeout(() => {
                     setResults(searchChallenges(cache, q, minTier, 20));
+                    setHighlightedIndex(0);
                 }, 120);
             };
 
@@ -306,11 +314,27 @@
             const handleGuess = async (r) => {
                 setQuery("");
                 setResults([]);
+                setHighlightedIndex(0);
                 const res = await onGuess(r);
                 if (res && res.ok && !res.correct && !res.locked) {
                     setWrongFlash(true);
                     if (wrongFlashTimeout.current) clearTimeout(wrongFlashTimeout.current);
                     wrongFlashTimeout.current = setTimeout(() => setWrongFlash(false), 1500);
+                }
+            };
+
+            const handleSearchKeyDown = (e) => {
+                if (hasGuessed || results.length === 0) return;
+                if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setHighlightedIndex(i => Math.min(i + 1, results.length - 1));
+                } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setHighlightedIndex(i => Math.max(i - 1, 0));
+                } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    const chosen = results[highlightedIndex];
+                    if (chosen) handleGuess(chosen);
                 }
             };
 
@@ -340,11 +364,19 @@
                                             ✗ Not quite — try again!
                                         </div>
                                     )}
-                                    <input value={query} onChange={e => search(e.target.value)} autoFocus className="w-full bg-[#0f1018] border-2 border-white/5 focus:border-pink-500/50 rounded-2xl px-6 py-5 text-lg font-medium focus:outline-none placeholder:text-slate-600" placeholder="Start typing a map name..." />
+                                    <input value={query} onChange={e => search(e.target.value)} onKeyDown={handleSearchKeyDown} autoFocus autoComplete="off" className="w-full bg-[#0f1018] border-2 border-white/5 focus:border-pink-500/50 rounded-2xl px-6 py-5 text-lg font-medium focus:outline-none placeholder:text-slate-600" placeholder="Start typing a map name..." />
                                     {results.length > 0 && (
                                         <div className="absolute z-20 w-full mt-3 bg-[#12131c] rounded-2xl overflow-hidden max-h-72 overflow-y-auto border border-white/10 shadow-2xl">
-                                            {results.map(r => (
-                                                <button key={r.id} onClick={() => handleGuess(r)} className="block w-full text-left px-6 py-4 text-base font-medium hover:bg-pink-500/10 hover:text-pink-100 border-b border-white/5 last:border-0">{formatChallengeName(r)}</button>
+                                            {results.map((r, i) => (
+                                                <button
+                                                    key={r.id}
+                                                    ref={el => resultRefs.current[i] = el}
+                                                    onClick={() => handleGuess(r)}
+                                                    onMouseEnter={() => setHighlightedIndex(i)}
+                                                    className={`block w-full text-left px-6 py-4 text-base font-medium border-b border-white/5 last:border-0 transition-colors ${i === highlightedIndex ? 'bg-pink-500/10 text-pink-100' : 'hover:bg-pink-500/10 hover:text-pink-100'}`}
+                                                >
+                                                    {formatChallengeName(r)}
+                                                </button>
                                             ))}
                                         </div>
                                     )}
@@ -440,11 +472,7 @@
             );
         }
 
-        // Free-tier Render instances spin down after idling and can take
-        // 30-60s to wake back up on the next request. Without this, a user
-        // hitting a sleeping server just sees "Connecting..." forever with no
-        // explanation - this promotes that into a clearer, non-scary message
-        // after a few seconds, and reports a hard failure if it never lands.
+
         const SLOW_CONNECT_MS = 6000;
 
         function App() {
@@ -466,10 +494,7 @@
             const challengeCache = useRef(null);
             const challengeCachePromise = useRef(null);
 
-            // The socket setup effect below only runs once on mount, so its
-            // closures would otherwise only ever see the initial (null)
-            // session. This ref lets the connect/reconnect handler always
-            // read whatever session is current at the moment it fires.
+
             const sessionRef = useRef(null);
             useEffect(() => { sessionRef.current = session; }, [session]);
 
@@ -489,8 +514,7 @@
                 });
                 socketRef.current = socket;
 
-                // Give the server a few seconds before assuming it's just
-                // asleep, rather than immediately alarming the user.
+
                 let slowTimer = setTimeout(() => {
                     setConnState(prev => (prev === "connected" ? prev : "slow"));
                 }, SLOW_CONNECT_MS);
@@ -500,10 +524,7 @@
                     setConnected(true);
                     setConnState("connected");
 
-                    // Runs on first connect AND every reconnect - this is what
-                    // resyncs a player who dropped mid-countdown/round/reveal
-                    // and would otherwise be stuck on a stale screen forever,
-                    // since one-off broadcast events they missed never replay.
+
                     const toRejoin = sessionRef.current || loadSession();
                     if (toRejoin) {
                         socket.emit("rejoin_lobby", toRejoin, (res) => {
